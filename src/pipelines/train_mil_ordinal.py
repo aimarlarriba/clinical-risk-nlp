@@ -1,0 +1,305 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+import numpy as np
+import pandas as pd
+from sklearn.metrics import (
+    average_precision_score,
+    cohen_kappa_score,
+    confusion_matrix,
+    f1_score,
+)
+import torch
+import torch.nn as nn
+
+ORDINAL_LABELS: list[str] = [
+    "Supportive",
+    "Indicator",
+    "Ideation",
+    "Behavior",
+    "Attempt",
+]
+
+
+class AttentionMILOrdinal(nn.Module):
+    def __init__(self, embed_dim: int, hidden_dim: int = 64, dropout: float = 0.3, num_classes: int = 5) -> None:
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Linear(embed_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Dropout(dropout),
+        )
+        self.attn_v = nn.Linear(hidden_dim, hidden_dim // 2)
+        self.attn_u = nn.Linear(hidden_dim, hidden_dim // 2)
+        self.attn_w = nn.Linear(hidden_dim // 2, 1, bias=False)
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 2, num_classes - 1),
+        )
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.proj(x)
+        a_tanh = torch.tanh(self.attn_v(h))
+        a_sigm = torch.sigmoid(self.attn_u(h))
+        scores = self.attn_w(a_tanh * a_sigm).squeeze(-1)
+        scores = scores.masked_fill(~mask, -1e9)
+        weights = torch.softmax(scores, dim=-1)
+        attn_repr = torch.bmm(weights.unsqueeze(1), h).squeeze(1)
+        h_masked = h.masked_fill(~mask.unsqueeze(-1), -1e9)
+        max_repr = h_masked.max(dim=1).values
+        bag_repr = torch.cat([attn_repr, max_repr], dim=-1)
+        logits = self.classifier(bag_repr)
+        return logits, weights
+
+
+def thresholds_to_class_probs(cum_probs: np.ndarray) -> np.ndarray:
+    n_samples, k_minus_1 = cum_probs.shape
+    num_classes = k_minus_1 + 1
+    p_gt = np.clip(cum_probs, 0.0, 1.0)
+    probs = np.zeros((n_samples, num_classes), dtype=np.float64)
+    probs[:, 0] = 1.0 - p_gt[:, 0]
+    for c in range(1, num_classes - 1):
+        probs[:, c] = np.maximum(0.0, p_gt[:, c - 1] - p_gt[:, c])
+    probs[:, -1] = p_gt[:, -1]
+    row_sums = probs.sum(axis=1, keepdims=True)
+    row_sums = np.where(row_sums <= 1e-12, 1.0, row_sums)
+    return probs / row_sums
+
+
+def build_user_tensors(
+    df: pd.DataFrame,
+    embeddings: np.ndarray,
+) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ordered = df.sort_values(["user_id", "post_idx", "row_id"]).reset_index(drop=True)
+    users: list[str] = []
+    y_list: list[int] = []
+    fold_list: list[int] = []
+    user_mats: list[np.ndarray] = []
+
+    for uid, grp in ordered.groupby("user_id", sort=True):
+        row_ids = grp["row_id"].to_numpy(dtype=np.int64)
+        user_mats.append(embeddings[row_ids])
+        users.append(str(uid))
+        y_list.append(int(grp["ordinal_label"].iloc[0]))
+        fold_list.append(int(grp["fold"].iloc[0]))
+
+    max_posts = max(m.shape[0] for m in user_mats)
+    embed_dim = embeddings.shape[1]
+    n_users = len(users)
+
+    x_pad = np.zeros((n_users, max_posts, embed_dim), dtype=np.float32)
+    mask = np.zeros((n_users, max_posts), dtype=bool)
+    for i, mat in enumerate(user_mats):
+        m_len = mat.shape[0]
+        x_pad[i, :m_len, :] = mat
+        mask[i, :m_len] = True
+
+    return (
+        users,
+        x_pad,
+        mask,
+        np.asarray(y_list, dtype=np.int64),
+        np.asarray(fold_list, dtype=np.int64),
+    )
+
+
+def compute_pos_weights(y_train: np.ndarray, num_classes: int, device: torch.device) -> torch.Tensor:
+    weights = []
+    n_total = len(y_train)
+    for k in range(num_classes - 1):
+        pos = float((y_train > k).sum())
+        neg = float(n_total - pos)
+        w = neg / max(pos, 1.0)
+        weights.append(min(max(w, 0.5), 2.5))
+    return torch.tensor(weights, dtype=torch.float32, device=device)
+
+
+def train_one_fold(
+    x_tr: np.ndarray,
+    m_tr: np.ndarray,
+    y_tr: np.ndarray,
+    x_va: np.ndarray,
+    m_va: np.ndarray,
+    y_va: np.ndarray,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    weight_decay: float,
+    hidden_dim: int,
+    dropout: float,
+    seed: int,
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray]:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    model = AttentionMILOrdinal(
+        embed_dim=x_tr.shape[-1],
+        hidden_dim=hidden_dim,
+        dropout=dropout,
+        num_classes=len(ORDINAL_LABELS),
+    ).to(device)
+
+    pos_weight = compute_pos_weights(y_tr, len(ORDINAL_LABELS), device)
+    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    # criterion = nn.BCEWithLogitsLoss()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    targets_tr = np.zeros((len(y_tr), len(ORDINAL_LABELS) - 1), dtype=np.float32)
+    for k in range(len(ORDINAL_LABELS) - 1):
+        targets_tr[:, k] = (y_tr > k).astype(np.float32)
+
+    x_tr_t = torch.from_numpy(x_tr).to(device)
+    m_tr_t = torch.from_numpy(m_tr).to(device)
+    t_tr_t = torch.from_numpy(targets_tr).to(device)
+
+    n_tr = len(y_tr)
+    for _ in range(epochs):
+        model.train()
+        perm = torch.randperm(n_tr, device=device)
+        for start in range(0, n_tr, batch_size):
+            idx = perm[start : start + batch_size]
+            optimizer.zero_grad()
+            logits, _ = model(x_tr_t[idx], m_tr_t[idx])
+            loss = criterion(logits, t_tr_t[idx])
+            loss.backward()
+            optimizer.step()
+
+    model.eval()
+    with torch.no_grad():
+        x_va_t = torch.from_numpy(x_va).to(device)
+        m_va_t = torch.from_numpy(m_va).to(device)
+        logits_va, attn_va = model(x_va_t, m_va_t)
+        cum_probs_va = torch.sigmoid(logits_va).cpu().numpy()
+        weights_va = attn_va.cpu().numpy()
+
+    class_probs_va = thresholds_to_class_probs(cum_probs_va)
+    return class_probs_va, weights_va
+
+
+def evaluate_oof(users: list[str], y_true: np.ndarray, oof_probs: np.ndarray, folds: np.ndarray) -> dict[str, Any]:
+    # Opción 1: elegir la clase con mayor probabilidad (argmax)
+    # oof_pred = np.argmax(oof_probs, axis=1)
+    # Opción 2: elegir la clase calculando la nota media esperada entre 0 y 4 y redondeando al entero más cercano
+    expected_scores = oof_probs @ np.arange(oof_probs.shape[1], dtype=np.float64)
+    oof_pred = np.rint(expected_scores).astype(int)
+    # Hasta aqui
+    fold_macro_f1: list[float] = []
+    fold_qwk: list[float] = []
+
+    for f in sorted(np.unique(folds).tolist()):
+        mask_f = folds == f
+        fold_macro_f1.append(float(f1_score(y_true[mask_f], oof_pred[mask_f], average="macro", zero_division=0)))
+        fold_qwk.append(float(cohen_kappa_score(y_true[mask_f], oof_pred[mask_f], weights="quadratic")))
+
+    qwk_oof = float(cohen_kappa_score(y_true, oof_pred, weights="quadratic"))
+    macro_f1_oof = float(f1_score(y_true, oof_pred, average="macro", zero_division=0))
+    mae_ordinal = float(np.mean(np.abs(y_true - oof_pred)))
+
+    per_class: dict[str, dict[str, Any]] = {}
+    pr_aucs: dict[str, float] = {}
+    for idx, label in enumerate(ORDINAL_LABELS):
+        y_bin = (y_true == idx).astype(int)
+        p_bin = (oof_pred == idx).astype(int)
+        tp = int(((y_bin == 1) & (p_bin == 1)).sum())
+        fp = int(((y_bin == 0) & (p_bin == 1)).sum())
+        fn = int(((y_bin == 1) & (p_bin == 0)).sum())
+        prec = tp / max(tp + fp, 1)
+        rec = tp / max(tp + fn, 1)
+        f1 = (2 * prec * rec) / max(prec + rec, 1e-12)
+        ap = float(average_precision_score(y_bin, oof_probs[:, idx]))
+        per_class[label] = {
+            "precision": round(prec, 4),
+            "recall": round(rec, 4),
+            "f1": round(f1, 4),
+            "pr_auc": round(ap, 4),
+            "support_users": int(y_bin.sum()),
+        }
+        pr_aucs[label] = round(ap, 4)
+
+    pr_aucs["macro_pr_auc"] = round(float(np.mean([v["pr_auc"] for v in per_class.values()])), 4)
+
+    return {
+        "n_users": int(len(users)),
+        "labels_order": ORDINAL_LABELS,
+        "oof_macro_f1": round(macro_f1_oof, 4),
+        "fold_macro_f1_mean": round(float(np.mean(fold_macro_f1)), 4),
+        "fold_macro_f1_std": round(float(np.std(fold_macro_f1)), 4),
+        "oof_qwk": round(qwk_oof, 4),
+        "fold_qwk_mean": round(float(np.mean(fold_qwk)), 4),
+        "oof_ordinal_mae": round(mae_ordinal, 4),
+        "oof_pr_auc": pr_aucs,
+        "oof_confusion_matrix": confusion_matrix(y_true, oof_pred, labels=list(range(len(ORDINAL_LABELS)))).tolist(),
+        "per_class_metrics": per_class,
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train 5-fold Attention MIL Ordinal model on cached post embeddings")
+    parser.add_argument("--input-parquet", type=Path, default=Path("data/interim/posts_folds_ordinal.parquet"))
+    parser.add_argument("--embeddings-npy", type=Path, default=Path("data/interim/post_embeddings_minilm.npy"))
+    parser.add_argument("--metrics-out", type=Path, default=Path("artifacts/runs/step3_mil_ordinal.json"))
+    parser.add_argument("--epochs", type=int, default=35)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--hidden-dim", type=int, default=64)
+    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    torch.set_num_threads(min(12, torch.get_num_threads()))
+    device = torch.device("cpu")
+
+    df = pd.read_parquet(args.input_parquet)
+    emb = np.load(args.embeddings_npy)
+    assert len(df) == emb.shape[0]
+
+    users, x_pad, mask, y_all, folds_all = build_user_tensors(df, emb)
+    oof_probs = np.zeros((len(users), len(ORDINAL_LABELS)), dtype=np.float64)
+
+    for fold in sorted(np.unique(folds_all).tolist()):
+        va_mask = folds_all == fold
+        tr_mask = ~va_mask
+        probs_va, _ = train_one_fold(
+            x_tr=x_pad[tr_mask],
+            m_tr=mask[tr_mask],
+            y_tr=y_all[tr_mask],
+            x_va=x_pad[va_mask],
+            m_va=mask[va_mask],
+            y_va=y_all[va_mask],
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            hidden_dim=args.hidden_dim,
+            dropout=args.dropout,
+            seed=args.seed + int(fold),
+            device=device,
+        )
+        oof_probs[va_mask] = probs_va
+
+    results = evaluate_oof(users, y_all, oof_probs, folds_all)
+    args.metrics_out.parent.mkdir(parents=True, exist_ok=True)
+    args.metrics_out.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print("Saved metrics to:", args.metrics_out)
+    print(
+        f"OOF Macro-F1: {results['oof_macro_f1']} | "
+        f"OOF QWK: {results['oof_qwk']} | "
+        f"Ordinal MAE: {results['oof_ordinal_mae']}"
+    )
+    print(
+        f"Attempt F1: {results['per_class_metrics']['Attempt']['f1']} (PR-AUC: {results['per_class_metrics']['Attempt']['pr_auc']}) | "
+        f"Behavior F1: {results['per_class_metrics']['Behavior']['f1']} (PR-AUC: {results['per_class_metrics']['Behavior']['pr_auc']})"
+    )
+
+
+if __name__ == "__main__":
+    main()
