@@ -25,8 +25,18 @@ ORDINAL_LABELS: list[str] = [
 
 
 class AttentionMILOrdinal(nn.Module):
-    def __init__(self, embed_dim: int, hidden_dim: int = 64, dropout: float = 0.3, num_classes: int = 5) -> None:
+    def __init__(
+        self,
+        embed_dim: int,
+        hidden_dim: int = 64,
+        dropout: float = 0.3,
+        num_classes: int = 5,
+        pooling: str = "attn_max",
+    ) -> None:
         super().__init__()
+        if pooling not in {"attn", "attn_max"}:
+            raise ValueError(f"Unsupported pooling: {pooling}")
+        self.pooling = pooling
         self.proj = nn.Sequential(
             nn.Linear(embed_dim, hidden_dim),
             nn.Tanh(),
@@ -35,9 +45,10 @@ class AttentionMILOrdinal(nn.Module):
         self.attn_v = nn.Linear(hidden_dim, hidden_dim // 2)
         self.attn_u = nn.Linear(hidden_dim, hidden_dim // 2)
         self.attn_w = nn.Linear(hidden_dim // 2, 1, bias=False)
+        out_dim = hidden_dim * 2 if pooling == "attn_max" else hidden_dim
         self.classifier = nn.Sequential(
             nn.Dropout(dropout),
-            nn.Linear(hidden_dim * 2, num_classes - 1),
+            nn.Linear(out_dim, num_classes - 1),
         )
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -48,9 +59,12 @@ class AttentionMILOrdinal(nn.Module):
         scores = scores.masked_fill(~mask, -1e9)
         weights = torch.softmax(scores, dim=-1)
         attn_repr = torch.bmm(weights.unsqueeze(1), h).squeeze(1)
-        h_masked = h.masked_fill(~mask.unsqueeze(-1), -1e9)
-        max_repr = h_masked.max(dim=1).values
-        bag_repr = torch.cat([attn_repr, max_repr], dim=-1)
+        if self.pooling == "attn_max":
+            h_masked = h.masked_fill(~mask.unsqueeze(-1), -1e9)
+            max_repr = h_masked.max(dim=1).values
+            bag_repr = torch.cat([attn_repr, max_repr], dim=-1)
+        else:
+            bag_repr = attn_repr
         logits = self.classifier(bag_repr)
         return logits, weights
 
@@ -106,14 +120,19 @@ def build_user_tensors(
     )
 
 
-def compute_pos_weights(y_train: np.ndarray, num_classes: int, device: torch.device) -> torch.Tensor:
+def compute_pos_weights(
+    y_train: np.ndarray,
+    num_classes: int,
+    device: torch.device,
+    cap: float = 2.5,
+) -> torch.Tensor:
     weights = []
     n_total = len(y_train)
     for k in range(num_classes - 1):
         pos = float((y_train > k).sum())
         neg = float(n_total - pos)
         w = neg / max(pos, 1.0)
-        weights.append(min(max(w, 0.5), 2.5))
+        weights.append(min(max(w, 0.5), cap))
     return torch.tensor(weights, dtype=torch.float32, device=device)
 
 
@@ -123,13 +142,15 @@ def train_one_fold(
     y_tr: np.ndarray,
     x_va: np.ndarray,
     m_va: np.ndarray,
-    y_va: np.ndarray,
     epochs: int,
     batch_size: int,
     lr: float,
     weight_decay: float,
     hidden_dim: int,
     dropout: float,
+    pooling: str,
+    use_pos_weight: bool,
+    pos_weight_cap: float,
     seed: int,
     device: torch.device,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -141,11 +162,15 @@ def train_one_fold(
         hidden_dim=hidden_dim,
         dropout=dropout,
         num_classes=len(ORDINAL_LABELS),
+        pooling=pooling,
     ).to(device)
 
-    pos_weight = compute_pos_weights(y_tr, len(ORDINAL_LABELS), device)
-    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-    # criterion = nn.BCEWithLogitsLoss()
+    if use_pos_weight:
+        pos_weight = compute_pos_weights(y_tr, len(ORDINAL_LABELS), device, cap=pos_weight_cap)
+        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    else:
+        criterion = nn.BCEWithLogitsLoss()
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
     targets_tr = np.zeros((len(y_tr), len(ORDINAL_LABELS) - 1), dtype=np.float32)
@@ -180,13 +205,22 @@ def train_one_fold(
     return class_probs_va, weights_va
 
 
-def evaluate_oof(users: list[str], y_true: np.ndarray, oof_probs: np.ndarray, folds: np.ndarray) -> dict[str, Any]:
-    # Opción 1: elegir la clase con mayor probabilidad (argmax)
-    # oof_pred = np.argmax(oof_probs, axis=1)
-    # Opción 2: elegir la clase calculando la nota media esperada entre 0 y 4 y redondeando al entero más cercano
+def predict_from_probs(oof_probs: np.ndarray, decision_rule: str = "expected") -> np.ndarray:
+    if decision_rule == "argmax":
+        return np.argmax(oof_probs, axis=1)
     expected_scores = oof_probs @ np.arange(oof_probs.shape[1], dtype=np.float64)
-    oof_pred = np.rint(expected_scores).astype(int)
-    # Hasta aqui
+    return np.rint(expected_scores).astype(int)
+
+
+def evaluate_oof(
+    users: list[str],
+    y_true: np.ndarray,
+    oof_probs: np.ndarray,
+    folds: np.ndarray,
+    decision_rule: str = "expected",
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    oof_pred = predict_from_probs(oof_probs, decision_rule=decision_rule)
     fold_macro_f1: list[float] = []
     fold_qwk: list[float] = []
 
@@ -222,7 +256,7 @@ def evaluate_oof(users: list[str], y_true: np.ndarray, oof_probs: np.ndarray, fo
 
     pr_aucs["macro_pr_auc"] = round(float(np.mean([v["pr_auc"] for v in per_class.values()])), 4)
 
-    return {
+    result: dict[str, Any] = {
         "n_users": int(len(users)),
         "labels_order": ORDINAL_LABELS,
         "oof_macro_f1": round(macro_f1_oof, 4),
@@ -235,6 +269,9 @@ def evaluate_oof(users: list[str], y_true: np.ndarray, oof_probs: np.ndarray, fo
         "oof_confusion_matrix": confusion_matrix(y_true, oof_pred, labels=list(range(len(ORDINAL_LABELS)))).tolist(),
         "per_class_metrics": per_class,
     }
+    if config is not None:
+        result["config"] = config
+    return result
 
 
 def parse_args() -> argparse.Namespace:
@@ -242,6 +279,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--input-parquet", type=Path, default=Path("data/interim/posts_folds_ordinal.parquet"))
     parser.add_argument("--embeddings-npy", type=Path, default=Path("data/interim/post_embeddings_minilm.npy"))
     parser.add_argument("--metrics-out", type=Path, default=Path("artifacts/runs/step3_mil_ordinal.json"))
+    parser.add_argument("--oof-probs-out", type=Path, default=None)
+    parser.add_argument("--pooling", type=str, choices=["attn", "attn_max"], default="attn_max")
+    parser.add_argument("--pos-weight-cap", type=float, default=2.5)
+    parser.add_argument("--no-pos-weight", action="store_true")
+    parser.add_argument("--decision-rule", type=str, choices=["expected", "argmax"], default="expected")
     parser.add_argument("--epochs", type=int, default=35)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -273,21 +315,48 @@ def main() -> None:
             y_tr=y_all[tr_mask],
             x_va=x_pad[va_mask],
             m_va=mask[va_mask],
-            y_va=y_all[va_mask],
             epochs=args.epochs,
             batch_size=args.batch_size,
             lr=args.lr,
             weight_decay=args.weight_decay,
             hidden_dim=args.hidden_dim,
             dropout=args.dropout,
+            pooling=args.pooling,
+            use_pos_weight=not args.no_pos_weight,
+            pos_weight_cap=args.pos_weight_cap,
             seed=args.seed + int(fold),
             device=device,
         )
         oof_probs[va_mask] = probs_va
 
-    results = evaluate_oof(users, y_all, oof_probs, folds_all)
+    config = {
+        "input_parquet": str(args.input_parquet),
+        "embeddings_npy": str(args.embeddings_npy),
+        "pooling": args.pooling,
+        "use_pos_weight": not args.no_pos_weight,
+        "pos_weight_cap": args.pos_weight_cap,
+        "decision_rule": args.decision_rule,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "weight_decay": args.weight_decay,
+        "hidden_dim": args.hidden_dim,
+        "dropout": args.dropout,
+        "seed": args.seed,
+    }
+    results = evaluate_oof(users, y_all, oof_probs, folds_all, decision_rule=args.decision_rule, config=config)
     args.metrics_out.parent.mkdir(parents=True, exist_ok=True)
     args.metrics_out.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if args.oof_probs_out is not None:
+        args.oof_probs_out.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            args.oof_probs_out,
+            oof_probs=oof_probs,
+            y_true=y_all,
+            folds=folds_all,
+            users=np.asarray(users),
+        )
 
     print("Saved metrics to:", args.metrics_out)
     print(
