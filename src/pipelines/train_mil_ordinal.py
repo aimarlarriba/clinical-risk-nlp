@@ -32,11 +32,16 @@ class AttentionMILOrdinal(nn.Module):
         dropout: float = 0.3,
         num_classes: int = 5,
         pooling: str = "attn_max",
+        use_bag_stats: bool = False,
+        bag_stats_dim: int = 2,
     ) -> None:
         super().__init__()
         if pooling not in {"attn", "attn_max"}:
             raise ValueError(f"Unsupported pooling: {pooling}")
         self.pooling = pooling
+        self.use_bag_stats = use_bag_stats
+        self.bag_stats_dim = bag_stats_dim if use_bag_stats else 0
+
         self.proj = nn.Sequential(
             nn.Linear(embed_dim, hidden_dim),
             nn.Tanh(),
@@ -45,13 +50,35 @@ class AttentionMILOrdinal(nn.Module):
         self.attn_v = nn.Linear(hidden_dim, hidden_dim // 2)
         self.attn_u = nn.Linear(hidden_dim, hidden_dim // 2)
         self.attn_w = nn.Linear(hidden_dim // 2, 1, bias=False)
-        out_dim = hidden_dim * 2 if pooling == "attn_max" else hidden_dim
+
+        base_dim = hidden_dim * 2 if pooling == "attn_max" else hidden_dim
+        classifier_in_dim = base_dim + self.bag_stats_dim
         self.classifier = nn.Sequential(
             nn.Dropout(dropout),
-            nn.Linear(out_dim, num_classes - 1),
+            nn.Linear(classifier_in_dim, num_classes - 1),
         )
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def compute_bag_stats(
+        self,
+        mask: torch.Tensor,
+        weights: torch.Tensor,
+        log_len_mean: float,
+        log_len_std: float,
+    ) -> torch.Tensor:
+        lengths = mask.sum(dim=-1).to(dtype=weights.dtype)
+        log_len = torch.log1p(lengths)
+        log_len_norm = (log_len - log_len_mean) / max(log_len_std, 1e-6)
+
+        max_attn = (weights.masked_fill(~mask, 0.0)).max(dim=-1).values
+        return torch.stack([log_len_norm, max_attn], dim=-1)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor,
+        log_len_mean: float = 0.0,
+        log_len_std: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         h = self.proj(x)
         a_tanh = torch.tanh(self.attn_v(h))
         a_sigm = torch.sigmoid(self.attn_u(h))
@@ -59,12 +86,18 @@ class AttentionMILOrdinal(nn.Module):
         scores = scores.masked_fill(~mask, -1e9)
         weights = torch.softmax(scores, dim=-1)
         attn_repr = torch.bmm(weights.unsqueeze(1), h).squeeze(1)
+
         if self.pooling == "attn_max":
             h_masked = h.masked_fill(~mask.unsqueeze(-1), -1e9)
             max_repr = h_masked.max(dim=1).values
             bag_repr = torch.cat([attn_repr, max_repr], dim=-1)
         else:
             bag_repr = attn_repr
+
+        if self.use_bag_stats:
+            bag_stats = self.compute_bag_stats(mask, weights, log_len_mean, log_len_std)
+            bag_repr = torch.cat([bag_repr, bag_stats], dim=-1)
+
         logits = self.classifier(bag_repr)
         return logits, weights
 
@@ -136,6 +169,14 @@ def compute_pos_weights(
     return torch.tensor(weights, dtype=torch.float32, device=device)
 
 
+def compute_log_len_stats(m_tr: np.ndarray) -> tuple[float, float]:
+    lengths = m_tr.sum(axis=1).astype(np.float64)
+    log_lens = np.log1p(lengths)
+    mean_val = float(np.mean(log_lens))
+    std_val = float(np.std(log_lens))
+    return mean_val, max(std_val, 1e-6)
+
+
 def train_one_fold(
     x_tr: np.ndarray,
     m_tr: np.ndarray,
@@ -149,6 +190,7 @@ def train_one_fold(
     hidden_dim: int,
     dropout: float,
     pooling: str,
+    use_bag_stats: bool,
     use_pos_weight: bool,
     pos_weight_cap: float,
     seed: int,
@@ -163,7 +205,10 @@ def train_one_fold(
         dropout=dropout,
         num_classes=len(ORDINAL_LABELS),
         pooling=pooling,
+        use_bag_stats=use_bag_stats,
     ).to(device)
+
+    log_len_mean, log_len_std = compute_log_len_stats(m_tr)
 
     if use_pos_weight:
         pos_weight = compute_pos_weights(y_tr, len(ORDINAL_LABELS), device, cap=pos_weight_cap)
@@ -188,7 +233,7 @@ def train_one_fold(
         for start in range(0, n_tr, batch_size):
             idx = perm[start : start + batch_size]
             optimizer.zero_grad()
-            logits, _ = model(x_tr_t[idx], m_tr_t[idx])
+            logits, _ = model(x_tr_t[idx], m_tr_t[idx], log_len_mean, log_len_std)
             loss = criterion(logits, t_tr_t[idx])
             loss.backward()
             optimizer.step()
@@ -197,7 +242,7 @@ def train_one_fold(
     with torch.no_grad():
         x_va_t = torch.from_numpy(x_va).to(device)
         m_va_t = torch.from_numpy(m_va).to(device)
-        logits_va, attn_va = model(x_va_t, m_va_t)
+        logits_va, attn_va = model(x_va_t, m_va_t, log_len_mean, log_len_std)
         cum_probs_va = torch.sigmoid(logits_va).cpu().numpy()
         weights_va = attn_va.cpu().numpy()
 
@@ -281,6 +326,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--metrics-out", type=Path, default=Path("artifacts/runs/step3_mil_ordinal.json"))
     parser.add_argument("--oof-probs-out", type=Path, default=None)
     parser.add_argument("--pooling", type=str, choices=["attn", "attn_max"], default="attn_max")
+    parser.add_argument("--use-bag-stats", action="store_true")
     parser.add_argument("--pos-weight-cap", type=float, default=2.5)
     parser.add_argument("--no-pos-weight", action="store_true")
     parser.add_argument("--decision-rule", type=str, choices=["expected", "argmax"], default="expected")
@@ -322,6 +368,7 @@ def main() -> None:
             hidden_dim=args.hidden_dim,
             dropout=args.dropout,
             pooling=args.pooling,
+            use_bag_stats=args.use_bag_stats,
             use_pos_weight=not args.no_pos_weight,
             pos_weight_cap=args.pos_weight_cap,
             seed=args.seed + int(fold),
@@ -333,6 +380,7 @@ def main() -> None:
         "input_parquet": str(args.input_parquet),
         "embeddings_npy": str(args.embeddings_npy),
         "pooling": args.pooling,
+        "use_bag_stats": args.use_bag_stats,
         "use_pos_weight": not args.no_pos_weight,
         "pos_weight_cap": args.pos_weight_cap,
         "decision_rule": args.decision_rule,
