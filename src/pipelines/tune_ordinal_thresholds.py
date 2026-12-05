@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 import numpy as np
-from sklearn.metrics import cohen_kappa_score, confusion_matrix, f1_score
+from sklearn.metrics import cohen_kappa_score, confusion_matrix, f1_score, fbeta_score
 
 ORDINAL_LABELS: list[str] = [
     "Supportive",
@@ -32,8 +32,24 @@ def objective_score(
     preds: np.ndarray,
     metric: str,
     qwk_weight: float = 0.4,
+    attempt_fbeta: float = 1.0,
 ) -> float:
-    macro_f1 = float(f1_score(y_true, preds, average="macro", zero_division=0))
+    if attempt_fbeta != 1.0:
+        per_cls_f1 = f1_score(y_true, preds, labels=list(range(len(ORDINAL_LABELS))), average=None, zero_division=0)
+        attempt_fb = float(
+            fbeta_score(
+                (y_true == 4).astype(int),
+                (preds == 4).astype(int),
+                beta=attempt_fbeta,
+                zero_division=0,
+            )
+        )
+        mod_f1 = per_cls_f1.copy()
+        mod_f1[4] = attempt_fb
+        macro_f1 = float(np.mean(mod_f1))
+    else:
+        macro_f1 = float(f1_score(y_true, preds, average="macro", zero_division=0))
+
     if metric == "macro_f1":
         return macro_f1
     qwk = float(cohen_kappa_score(y_true, preds, weights="quadratic"))
@@ -51,8 +67,10 @@ def _search_grid(
     metric: str,
     qwk_weight: float,
     min_attempt_preds: int,
+    attempt_fbeta: float = 1.0,
+    max_t3: float | None = None,
     init_best_val: float = -1e9,
-    init_best_th: tuple[float, float, float, float] = (0.95, 1.75, 2.50, 3.10),
+    init_best_th: tuple[float, float, float, float] = (0.95, 1.75, 2.50, 2.75),
 ) -> tuple[float, tuple[float, float, float, float]]:
     best_val = init_best_val
     best_th = init_best_th
@@ -61,11 +79,19 @@ def _search_grid(
     for t0, t1, t2, t3 in itertools.product(g0, g1, g2, g3):
         if not (t0 < t1 < t2 < t3):
             continue
+        if max_t3 is not None and float(t3) > max_t3:
+            continue
         th = (float(t0), float(t1), float(t2), float(t3))
         preds = apply_thresholds(scores_tr, th)
         if int((preds == 4).sum()) < min_attempt_preds:
             continue
-        val = objective_score(y_tr, preds, metric=metric, qwk_weight=qwk_weight)
+        val = objective_score(
+            y_true=y_tr,
+            preds=preds,
+            metric=metric,
+            qwk_weight=qwk_weight,
+            attempt_fbeta=attempt_fbeta,
+        )
         if val > best_val:
             best_val = val
             best_th = th
@@ -79,15 +105,21 @@ def search_fold_thresholds(
     metric: str,
     qwk_weight: float,
     min_attempt_preds: int,
+    attempt_fbeta: float = 1.0,
+    max_t3: float | None = None,
     coarse_steps: int = 11,
     fine_radius: float = 0.05,
     fine_step: float = 0.025,
 ) -> tuple[float, float, float, float]:
+    t3_upper = min(3.40, max_t3) if max_t3 is not None else 3.40
+    t3_lower = min(2.20, t3_upper - 0.15)
+    t2_upper = min(2.85, t3_upper - 0.05)
+    t2_lower = min(2.00, t2_upper - 0.20)
     coarse_grids = (
         np.linspace(0.55, 1.35, coarse_steps),
         np.linspace(1.30, 2.15, coarse_steps),
-        np.linspace(2.10, 2.90, coarse_steps),
-        np.linspace(2.50, 3.40, coarse_steps + 2),
+        np.linspace(t2_lower, t2_upper, coarse_steps),
+        np.linspace(t3_lower, t3_upper, coarse_steps + 2),
     )
 
     best_val, best_th = _search_grid(
@@ -97,6 +129,8 @@ def search_fold_thresholds(
         metric=metric,
         qwk_weight=qwk_weight,
         min_attempt_preds=min_attempt_preds,
+        attempt_fbeta=attempt_fbeta,
+        max_t3=max_t3,
     )
 
     if fine_radius > 0.0 and fine_step > 0.0:
@@ -107,10 +141,12 @@ def search_fold_thresholds(
         _, best_th = _search_grid(
             y_tr=y_tr,
             scores_tr=scores_tr,
-            grids=fine_grids,  # type: ignore[arg-type]
+            grids=fine_grids,
             metric=metric,
             qwk_weight=qwk_weight,
             min_attempt_preds=min_attempt_preds,
+            attempt_fbeta=attempt_fbeta,
+            max_t3=max_t3,
             init_best_val=best_val,
             init_best_th=best_th,
         )
@@ -127,6 +163,8 @@ def evaluate_predictions(
     metric: str,
     qwk_weight: float,
     min_attempt_preds: int,
+    attempt_fbeta: float = 1.0,
+    max_t3: float | None = None,
 ) -> dict[str, Any]:
     fold_macro_f1: list[float] = []
     fold_qwk: list[float] = []
@@ -149,6 +187,9 @@ def evaluate_predictions(
             "precision": round(prec, 4),
             "recall": round(rec, 4),
             "f1": round(f1, 4),
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
             "support_users": int(y_bin.sum()),
         }
 
@@ -159,6 +200,8 @@ def evaluate_predictions(
             "metric": metric,
             "qwk_weight": qwk_weight,
             "min_attempt_preds_per_fold": min_attempt_preds,
+            "attempt_fbeta": attempt_fbeta,
+            "max_t3": max_t3,
         },
         "thresholds_per_fold": thresholds_per_fold,
         "oof_macro_f1": round(float(f1_score(y_true, oof_pred, average="macro", zero_division=0)), 4),
@@ -180,6 +223,8 @@ def run_single_weight(
     metric: str,
     qwk_weight: float,
     min_attempt_preds: int,
+    attempt_fbeta: float,
+    max_t3: float | None,
     coarse_steps: int,
     fine_radius: float,
     fine_step: float,
@@ -196,6 +241,8 @@ def run_single_weight(
             metric=metric,
             qwk_weight=qwk_weight,
             min_attempt_preds=min_attempt_preds,
+            attempt_fbeta=attempt_fbeta,
+            max_t3=max_t3,
             coarse_steps=coarse_steps,
             fine_radius=fine_radius,
             fine_step=fine_step,
@@ -212,6 +259,8 @@ def run_single_weight(
         metric=metric,
         qwk_weight=qwk_weight,
         min_attempt_preds=min_attempt_preds,
+        attempt_fbeta=attempt_fbeta,
+        max_t3=max_t3,
     )
 
 
@@ -223,6 +272,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--qwk-weight", type=float, default=0.4)
     parser.add_argument("--qwk-weights", type=float, nargs="*", default=None)
     parser.add_argument("--min-attempt-preds", type=int, default=2)
+    parser.add_argument("--attempt-fbeta", type=float, default=1.0)
+    parser.add_argument("--max-t3", type=float, default=None)
     parser.add_argument("--coarse-steps", type=int, default=11)
     parser.add_argument("--fine-radius", type=float, default=0.05)
     parser.add_argument("--fine-step", type=float, default=0.025)
@@ -259,6 +310,8 @@ def main() -> None:
             metric=args.metric,
             qwk_weight=float(w),
             min_attempt_preds=args.min_attempt_preds,
+            attempt_fbeta=args.attempt_fbeta,
+            max_t3=args.max_t3,
             coarse_steps=args.coarse_steps,
             fine_radius=args.fine_radius,
             fine_step=args.fine_step,
@@ -266,13 +319,17 @@ def main() -> None:
         out_path = _weight_suffix_path(args.metrics_out, float(w)) if multi_mode else args.metrics_out
         out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
+        att = results["per_class_metrics"]["Attempt"]
         summary_rows.append(
             {
                 "qwk_weight": float(w),
                 "oof_qwk": results["oof_qwk"],
                 "oof_macro_f1": results["oof_macro_f1"],
                 "oof_ordinal_mae": results["oof_ordinal_mae"],
-                "attempt_f1": results["per_class_metrics"]["Attempt"]["f1"],
+                "attempt_recall": att["recall"],
+                "attempt_f1": att["f1"],
+                "attempt_tp": att["tp"],
+                "attempt_fp": att["fp"],
                 "behavior_f1": results["per_class_metrics"]["Behavior"]["f1"],
                 "supportive_f1": results["per_class_metrics"]["Supportive"]["f1"],
                 "out": str(out_path),
@@ -280,12 +337,12 @@ def main() -> None:
         )
 
     if multi_mode:
-        print(f"{'qw':>5} | {'QWK':>6} | {'MacroF1':>7} | {'MAE':>6} | {'AttemptF1':>9} | {'BehavF1':>7} | {'SuppF1':>7}")
-        print("-" * 68)
+        print(f"{'qw':>5} | {'QWK':>6} | {'MacroF1':>7} | {'MAE':>6} | {'AttRec':>6} | {'AttemptF1':>9} | {'TP/FP':>7}")
+        print("-" * 70)
         for r in summary_rows:
             print(
                 f"{r['qwk_weight']:>5.2f} | {r['oof_qwk']:>6.4f} | {r['oof_macro_f1']:>7.4f} | "
-                f"{r['oof_ordinal_mae']:>6.4f} | {r['attempt_f1']:>9.4f} | {r['behavior_f1']:>7.4f} | {r['supportive_f1']:>7.4f}"
+                f"{r['oof_ordinal_mae']:>6.4f} | {r['attempt_recall']:>6.4f} | {r['attempt_f1']:>9.4f} | {r['attempt_tp']}/{r['attempt_fp']}"
             )
     else:
         r = summary_rows[0]
@@ -296,9 +353,8 @@ def main() -> None:
             f"Ordinal MAE: {r['oof_ordinal_mae']}"
         )
         print(
-            f"Attempt F1: {r['attempt_f1']} | "
-            f"Behavior F1: {r['behavior_f1']} | "
-            f"Supportive F1: {r['supportive_f1']}"
+            f"Attempt Recall: {r['attempt_recall']} (TP={r['attempt_tp']}, FP={r['attempt_fp']}) | "
+            f"Attempt F1: {r['attempt_f1']} | Behavior F1: {r['behavior_f1']} | Supportive F1: {r['supportive_f1']}"
         )
 
 

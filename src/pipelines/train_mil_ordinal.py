@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 from typing import Any
 import numpy as np
 import pandas as pd
@@ -23,6 +24,63 @@ ORDINAL_LABELS: list[str] = [
     "Attempt",
 ]
 
+FIRST_PERSON_WORDS = {"i", "me", "my", "myself", "im", "ive", "id"}
+SECOND_PERSON_WORDS = {"you", "your", "yours", "yourself", "youre", "youve", "youd"}
+CLINICAL_CAP_WORDS = {
+    "depression",
+    "depressed",
+    "pain",
+    "tired",
+    "exhaustion",
+    "fatigue",
+    "asthenia",
+    "anxiety",
+    "suicidal",
+    "suicide",
+    "hyperactive",
+    "irritable",
+    "illness",
+    "stress",
+    "fear",
+    "anger",
+    "mood",
+    "dysfunction",
+    "ache",
+    "overdose",
+}
+ATTEMPT_KW_RE = re.compile(
+    r"\b(attempt|attempted|attempts|overdose|overdosed|od|hospital|hospitalized|er|psych ward|icu|stomach pumped|survived|last night|goodbye|suicide note|hang myself|slit|cut my|jumped|jump off|pulled the trigger)\b",
+    re.IGNORECASE,
+)
+CAP_MID_RE = re.compile(r"(?<=[a-z]\s)[A-Z][a-z]+")
+WORD_RE = re.compile(r"[A-Za-z']+")
+
+
+def extract_chunk_features(df: pd.DataFrame) -> np.ndarray:
+    ordered = df.sort_values("row_id").reset_index(drop=True)
+    texts = ordered["text"].fillna("").astype(str).tolist()
+    feats = np.zeros((len(texts), 5), dtype=np.float32)
+
+    for idx, txt in enumerate(texts):
+        words = WORD_RE.findall(txt)
+        n_w = max(len(words), 1)
+        lower_words = [w.lower().replace("'", "") for w in words]
+
+        fp_count = sum(1 for w in lower_words if w in FIRST_PERSON_WORDS)
+        sp_count = sum(1 for w in lower_words if w in SECOND_PERSON_WORDS)
+
+        mid_caps = {m.group(0).lower() for m in CAP_MID_RE.finditer(txt)}
+        clin_hits = len(mid_caps & CLINICAL_CAP_WORDS) + (1 if len(mid_caps) >= 2 else 0)
+        att_hits = len(ATTEMPT_KW_RE.findall(txt))
+
+        feats[idx, 0] = fp_count / n_w
+        feats[idx, 1] = sp_count / n_w
+        feats[idx, 2] = float(np.log1p(len(words)))
+        feats[idx, 3] = float(np.log1p(clin_hits))
+        feats[idx, 4] = float(np.log1p(att_hits))
+
+    return feats
+
 
 class AttentionMILOrdinal(nn.Module):
     def __init__(
@@ -34,6 +92,7 @@ class AttentionMILOrdinal(nn.Module):
         pooling: str = "attn_max",
         use_bag_stats: bool = False,
         bag_stats_dim: int = 2,
+        chunk_feat_dim: int = 0,
     ) -> None:
         super().__init__()
         if pooling not in {"attn", "attn_max"}:
@@ -41,9 +100,11 @@ class AttentionMILOrdinal(nn.Module):
         self.pooling = pooling
         self.use_bag_stats = use_bag_stats
         self.bag_stats_dim = bag_stats_dim if use_bag_stats else 0
+        self.chunk_feat_dim = chunk_feat_dim
 
+        in_dim = embed_dim + chunk_feat_dim
         self.proj = nn.Sequential(
-            nn.Linear(embed_dim, hidden_dim),
+            nn.Linear(in_dim, hidden_dim),
             nn.Tanh(),
             nn.Dropout(dropout),
         )
@@ -119,6 +180,7 @@ def thresholds_to_class_probs(cum_probs: np.ndarray) -> np.ndarray:
 def build_user_tensors(
     df: pd.DataFrame,
     embeddings: np.ndarray,
+    chunk_feats: np.ndarray | None = None,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     ordered = df.sort_values(["user_id", "post_idx", "row_id"]).reset_index(drop=True)
     users: list[str] = []
@@ -126,18 +188,24 @@ def build_user_tensors(
     fold_list: list[int] = []
     user_mats: list[np.ndarray] = []
 
+    use_cf = chunk_feats is not None
     for uid, grp in ordered.groupby("user_id", sort=True):
         row_ids = grp["row_id"].to_numpy(dtype=np.int64)
-        user_mats.append(embeddings[row_ids])
+        emb_part = embeddings[row_ids]
+        if use_cf:
+            cf_part = chunk_feats[row_ids]
+            user_mats.append(np.concatenate([emb_part, cf_part], axis=-1).astype(np.float32))
+        else:
+            user_mats.append(emb_part.astype(np.float32))
         users.append(str(uid))
         y_list.append(int(grp["ordinal_label"].iloc[0]))
         fold_list.append(int(grp["fold"].iloc[0]))
 
     max_posts = max(m.shape[0] for m in user_mats)
-    embed_dim = embeddings.shape[1]
+    feat_dim = user_mats[0].shape[1]
     n_users = len(users)
 
-    x_pad = np.zeros((n_users, max_posts, embed_dim), dtype=np.float32)
+    x_pad = np.zeros((n_users, max_posts, feat_dim), dtype=np.float32)
     mask = np.zeros((n_users, max_posts), dtype=bool)
     for i, mat in enumerate(user_mats):
         m_len = mat.shape[0]
@@ -151,6 +219,36 @@ def build_user_tensors(
         np.asarray(y_list, dtype=np.int64),
         np.asarray(fold_list, dtype=np.int64),
     )
+
+
+def standardize_chunk_feats_fold(
+    x_tr: np.ndarray,
+    m_tr: np.ndarray,
+    x_va: np.ndarray,
+    m_va: np.ndarray,
+    embed_dim: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if x_tr.shape[-1] == embed_dim:
+        return x_tr, x_va
+
+    x_tr_out = x_tr.copy()
+    x_va_out = x_va.copy()
+
+    tr_cf = x_tr[:, :, embed_dim:][m_tr]
+    mean_cf = np.mean(tr_cf, axis=0, keepdims=True).astype(np.float32)
+    std_cf = np.maximum(np.std(tr_cf, axis=0, keepdims=True), 1e-6).astype(np.float32)
+
+    x_tr_out[:, :, embed_dim:] = np.where(
+        m_tr[:, :, None],
+        (x_tr[:, :, embed_dim:] - mean_cf) / std_cf,
+        0.0,
+    )
+    x_va_out[:, :, embed_dim:] = np.where(
+        m_va[:, :, None],
+        (x_va[:, :, embed_dim:] - mean_cf) / std_cf,
+        0.0,
+    )
+    return x_tr_out, x_va_out
 
 
 def compute_pos_weights(
@@ -183,6 +281,7 @@ def train_one_fold(
     y_tr: np.ndarray,
     x_va: np.ndarray,
     m_va: np.ndarray,
+    embed_dim: int,
     epochs: int,
     batch_size: int,
     lr: float,
@@ -199,13 +298,17 @@ def train_one_fold(
     torch.manual_seed(seed)
     np.random.seed(seed)
 
+    x_tr_s, x_va_s = standardize_chunk_feats_fold(x_tr, m_tr, x_va, m_va, embed_dim=embed_dim)
+    chunk_feat_dim = max(0, x_tr_s.shape[-1] - embed_dim)
+
     model = AttentionMILOrdinal(
-        embed_dim=x_tr.shape[-1],
+        embed_dim=embed_dim,
         hidden_dim=hidden_dim,
         dropout=dropout,
         num_classes=len(ORDINAL_LABELS),
         pooling=pooling,
         use_bag_stats=use_bag_stats,
+        chunk_feat_dim=chunk_feat_dim,
     ).to(device)
 
     log_len_mean, log_len_std = compute_log_len_stats(m_tr)
@@ -222,7 +325,7 @@ def train_one_fold(
     for k in range(len(ORDINAL_LABELS) - 1):
         targets_tr[:, k] = (y_tr > k).astype(np.float32)
 
-    x_tr_t = torch.from_numpy(x_tr).to(device)
+    x_tr_t = torch.from_numpy(x_tr_s).to(device)
     m_tr_t = torch.from_numpy(m_tr).to(device)
     t_tr_t = torch.from_numpy(targets_tr).to(device)
 
@@ -240,7 +343,7 @@ def train_one_fold(
 
     model.eval()
     with torch.no_grad():
-        x_va_t = torch.from_numpy(x_va).to(device)
+        x_va_t = torch.from_numpy(x_va_s).to(device)
         m_va_t = torch.from_numpy(m_va).to(device)
         logits_va, attn_va = model(x_va_t, m_va_t, log_len_mean, log_len_std)
         cum_probs_va = torch.sigmoid(logits_va).cpu().numpy()
@@ -327,6 +430,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--oof-probs-out", type=Path, default=None)
     parser.add_argument("--pooling", type=str, choices=["attn", "attn_max"], default="attn_max")
     parser.add_argument("--use-bag-stats", action="store_true")
+    parser.add_argument("--use-chunk-feats", action="store_true")
     parser.add_argument("--pos-weight-cap", type=float, default=2.5)
     parser.add_argument("--no-pos-weight", action="store_true")
     parser.add_argument("--decision-rule", type=str, choices=["expected", "argmax"], default="expected")
@@ -346,10 +450,16 @@ def main() -> None:
     device = torch.device("cpu")
 
     df = pd.read_parquet(args.input_parquet)
+    if "row_id" not in df.columns:
+        df = df.reset_index(drop=True)
+        df["row_id"] = df.index.astype(int)
+
     emb = np.load(args.embeddings_npy)
     assert len(df) == emb.shape[0]
+    embed_dim = int(emb.shape[1])
 
-    users, x_pad, mask, y_all, folds_all = build_user_tensors(df, emb)
+    chunk_feats = extract_chunk_features(df) if args.use_chunk_feats else None
+    users, x_pad, mask, y_all, folds_all = build_user_tensors(df, emb, chunk_feats=chunk_feats)
     oof_probs = np.zeros((len(users), len(ORDINAL_LABELS)), dtype=np.float64)
 
     for fold in sorted(np.unique(folds_all).tolist()):
@@ -361,6 +471,7 @@ def main() -> None:
             y_tr=y_all[tr_mask],
             x_va=x_pad[va_mask],
             m_va=mask[va_mask],
+            embed_dim=embed_dim,
             epochs=args.epochs,
             batch_size=args.batch_size,
             lr=args.lr,
@@ -381,6 +492,7 @@ def main() -> None:
         "embeddings_npy": str(args.embeddings_npy),
         "pooling": args.pooling,
         "use_bag_stats": args.use_bag_stats,
+        "use_chunk_feats": args.use_chunk_feats,
         "use_pos_weight": not args.no_pos_weight,
         "pos_weight_cap": args.pos_weight_cap,
         "decision_rule": args.decision_rule,
