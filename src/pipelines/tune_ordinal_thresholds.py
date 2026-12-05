@@ -69,8 +69,9 @@ def _search_grid(
     min_attempt_preds: int,
     attempt_fbeta: float = 1.0,
     max_t3: float | None = None,
+    min_gap_23: float = 0.0,
     init_best_val: float = -1e9,
-    init_best_th: tuple[float, float, float, float] = (0.95, 1.75, 2.50, 2.75),
+    init_best_th: tuple[float, float, float, float] = (0.95, 1.75, 2.35, 2.60),
 ) -> tuple[float, tuple[float, float, float, float]]:
     best_val = init_best_val
     best_th = init_best_th
@@ -78,6 +79,8 @@ def _search_grid(
 
     for t0, t1, t2, t3 in itertools.product(g0, g1, g2, g3):
         if not (t0 < t1 < t2 < t3):
+            continue
+        if min_gap_23 > 0.0 and (float(t3) - float(t2)) < min_gap_23:
             continue
         if max_t3 is not None and float(t3) > max_t3:
             continue
@@ -107,14 +110,15 @@ def search_fold_thresholds(
     min_attempt_preds: int,
     attempt_fbeta: float = 1.0,
     max_t3: float | None = None,
+    min_gap_23: float = 0.0,
     coarse_steps: int = 11,
     fine_radius: float = 0.05,
     fine_step: float = 0.025,
 ) -> tuple[float, float, float, float]:
     t3_upper = min(3.40, max_t3) if max_t3 is not None else 3.40
-    t3_lower = min(2.20, t3_upper - 0.15)
-    t2_upper = min(2.85, t3_upper - 0.05)
-    t2_lower = min(2.00, t2_upper - 0.20)
+    t3_lower = min(2.20, t3_upper - max(0.15, min_gap_23 + 0.05))
+    t2_upper = min(2.85, t3_upper - max(0.05, min_gap_23))
+    t2_lower = min(1.90, t2_upper - 0.20)
     coarse_grids = (
         np.linspace(0.55, 1.35, coarse_steps),
         np.linspace(1.30, 2.15, coarse_steps),
@@ -131,6 +135,7 @@ def search_fold_thresholds(
         min_attempt_preds=min_attempt_preds,
         attempt_fbeta=attempt_fbeta,
         max_t3=max_t3,
+        min_gap_23=min_gap_23,
     )
 
     if fine_radius > 0.0 and fine_step > 0.0:
@@ -147,6 +152,7 @@ def search_fold_thresholds(
             min_attempt_preds=min_attempt_preds,
             attempt_fbeta=attempt_fbeta,
             max_t3=max_t3,
+            min_gap_23=min_gap_23,
             init_best_val=best_val,
             init_best_th=best_th,
         )
@@ -165,6 +171,7 @@ def evaluate_predictions(
     min_attempt_preds: int,
     attempt_fbeta: float = 1.0,
     max_t3: float | None = None,
+    min_gap_23: float = 0.0,
 ) -> dict[str, Any]:
     fold_macro_f1: list[float] = []
     fold_qwk: list[float] = []
@@ -202,6 +209,7 @@ def evaluate_predictions(
             "min_attempt_preds_per_fold": min_attempt_preds,
             "attempt_fbeta": attempt_fbeta,
             "max_t3": max_t3,
+            "min_gap_23": min_gap_23,
         },
         "thresholds_per_fold": thresholds_per_fold,
         "oof_macro_f1": round(float(f1_score(y_true, oof_pred, average="macro", zero_division=0)), 4),
@@ -225,6 +233,7 @@ def run_single_weight(
     min_attempt_preds: int,
     attempt_fbeta: float,
     max_t3: float | None,
+    min_gap_23: float,
     coarse_steps: int,
     fine_radius: float,
     fine_step: float,
@@ -243,6 +252,7 @@ def run_single_weight(
             min_attempt_preds=min_attempt_preds,
             attempt_fbeta=attempt_fbeta,
             max_t3=max_t3,
+            min_gap_23=min_gap_23,
             coarse_steps=coarse_steps,
             fine_radius=fine_radius,
             fine_step=fine_step,
@@ -261,6 +271,7 @@ def run_single_weight(
         min_attempt_preds=min_attempt_preds,
         attempt_fbeta=attempt_fbeta,
         max_t3=max_t3,
+        min_gap_23=min_gap_23,
     )
 
 
@@ -274,6 +285,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-attempt-preds", type=int, default=2)
     parser.add_argument("--attempt-fbeta", type=float, default=1.0)
     parser.add_argument("--max-t3", type=float, default=None)
+    parser.add_argument("--min-gap-23", type=float, default=0.0)
     parser.add_argument("--coarse-steps", type=int, default=11)
     parser.add_argument("--fine-radius", type=float, default=0.05)
     parser.add_argument("--fine-step", type=float, default=0.025)
@@ -312,6 +324,7 @@ def main() -> None:
             min_attempt_preds=args.min_attempt_preds,
             attempt_fbeta=args.attempt_fbeta,
             max_t3=args.max_t3,
+            min_gap_23=args.min_gap_23,
             coarse_steps=args.coarse_steps,
             fine_radius=args.fine_radius,
             fine_step=args.fine_step,
@@ -320,6 +333,7 @@ def main() -> None:
         out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
         att = results["per_class_metrics"]["Attempt"]
+        beh = results["per_class_metrics"]["Behavior"]
         summary_rows.append(
             {
                 "qwk_weight": float(w),
@@ -330,19 +344,21 @@ def main() -> None:
                 "attempt_f1": att["f1"],
                 "attempt_tp": att["tp"],
                 "attempt_fp": att["fp"],
-                "behavior_f1": results["per_class_metrics"]["Behavior"]["f1"],
+                "behavior_recall": beh["recall"],
+                "behavior_f1": beh["f1"],
                 "supportive_f1": results["per_class_metrics"]["Supportive"]["f1"],
                 "out": str(out_path),
             }
         )
 
     if multi_mode:
-        print(f"{'qw':>5} | {'QWK':>6} | {'MacroF1':>7} | {'MAE':>6} | {'AttRec':>6} | {'AttemptF1':>9} | {'TP/FP':>7}")
-        print("-" * 70)
+        print(f"{'qw':>5} | {'QWK':>6} | {'MacroF1':>7} | {'MAE':>6} | {'AttRec':>6} | {'AttF1':>6} | {'BehRec':>6} | {'BehF1':>6}")
+        print("-" * 74)
         for r in summary_rows:
             print(
                 f"{r['qwk_weight']:>5.2f} | {r['oof_qwk']:>6.4f} | {r['oof_macro_f1']:>7.4f} | "
-                f"{r['oof_ordinal_mae']:>6.4f} | {r['attempt_recall']:>6.4f} | {r['attempt_f1']:>9.4f} | {r['attempt_tp']}/{r['attempt_fp']}"
+                f"{r['oof_ordinal_mae']:>6.4f} | {r['attempt_recall']:>6.4f} | {r['attempt_f1']:>6.4f} | "
+                f"{r['behavior_recall']:>6.4f} | {r['behavior_f1']:>6.4f}"
             )
     else:
         r = summary_rows[0]
@@ -353,8 +369,8 @@ def main() -> None:
             f"Ordinal MAE: {r['oof_ordinal_mae']}"
         )
         print(
-            f"Attempt Recall: {r['attempt_recall']} (TP={r['attempt_tp']}, FP={r['attempt_fp']}) | "
-            f"Attempt F1: {r['attempt_f1']} | Behavior F1: {r['behavior_f1']} | Supportive F1: {r['supportive_f1']}"
+            f"Attempt Recall: {r['attempt_recall']} (TP={r['attempt_tp']}, FP={r['attempt_fp']}) | Attempt F1: {r['attempt_f1']} | "
+            f"Behavior Recall: {r['behavior_recall']} | Behavior F1: {r['behavior_f1']} | Supportive F1: {r['supportive_f1']}"
         )
 
 
